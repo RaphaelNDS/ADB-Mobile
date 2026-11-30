@@ -75,6 +75,9 @@ public class MainActivity extends Activity {
     SharedPreferences prefs;
     private RadioButton remoteOption;
     private View remoteBox;
+    private View localBox;
+    private TextView localPorts;
+    private EditText localPortField;
     private TextView pairingHelp;
     private Button notificationPairing;
     private Button qrPairing;
@@ -140,6 +143,11 @@ public class MainActivity extends Activity {
 
         remoteOption = findViewById(R.id.targetRemote);
         remoteBox = findViewById(R.id.remoteBox);
+        localBox = findViewById(R.id.localBox);
+        localPorts = findViewById(R.id.localPorts);
+        localPortField = findViewById(R.id.localConnectPort);
+        int savedLocalPort = Adb.localConnectPort(this);
+        if (savedLocalPort > 0) localPortField.setText(String.valueOf(savedLocalPort));
         pairingHelp = findViewById(R.id.pairingHelp);
         notificationPairing = findViewById(R.id.pairNotification);
         qrPairing = findViewById(R.id.pairQr);
@@ -166,9 +174,11 @@ public class MainActivity extends Activity {
         Button kioskSetup = findViewById(R.id.kioskSetup);
         Button inventoryButton = findViewById(R.id.inventory);
         Button mirrorButton = findViewById(R.id.mirror);
+        Button detectPorts = findViewById(R.id.detectPorts);
+        Button connectLocal = findViewById(R.id.connectLocal);
         actions = new Button[]{notificationPairing, qrPairing, pairManual, run, read, saveLog, installApk, pushFile,
                 pullFile, screenshot, chooseApp, appInfo, runBatch, live, kioskSetup, inventoryButton,
-                mirrorButton};
+                mirrorButton, detectPorts, connectLocal};
 
         devices = new DevicesPanel(this);
         runner = new DeviceRunner(this);
@@ -189,6 +199,8 @@ public class MainActivity extends Activity {
 
         notificationPairing.setOnClickListener(v -> startNotificationPairing());
         pairManual.setOnClickListener(v -> manualPairing());
+        detectPorts.setOnClickListener(v -> detectLocalPorts());
+        connectLocal.setOnClickListener(v -> connectLocal());
         qrPairing.setOnClickListener(v -> new QrPairing(this).open());
         run.setOnClickListener(v -> commands.confirmAndRun());
         read.setOnClickListener(v -> commands.readValue());
@@ -309,6 +321,7 @@ public class MainActivity extends Activity {
     private void updateMode() {
         boolean remote = isRemote();
         remoteBox.setVisibility(remote ? View.VISIBLE : View.GONE);
+        localBox.setVisibility(remote ? View.GONE : View.VISIBLE);
         notificationPairing.setVisibility(remote ? View.GONE : View.VISIBLE);
         qrPairing.setVisibility(remote ? View.VISIBLE : View.GONE);
         if (remote) {
@@ -320,7 +333,8 @@ public class MainActivity extends Activity {
             pairingHelp.setText("Em Configurações > Opções do desenvolvedor, ative \"Depuração sem fio\" "
                     + "(Samsung: \"Depuração por Wi-Fi\") e toque em \"Parear dispositivo com código de "
                     + "pareamento\". Digite o código na notificação do ADB Mobile ou, com a tela dividida, "
-                    + "nos campos abaixo.");
+                    + "informe abaixo a porta e o código exibidos (\"Detectar portas\" preenche a porta "
+                    + "com a tela de pareamento aberta). Depois do pareamento o app conecta sozinho.");
         }
         if (!remote && Build.VERSION.SDK_INT < 30) {
             append("Aviso: \"Depuração sem fio\" exige Android 11+. Neste aparelho o modo local requer root.");
@@ -430,13 +444,90 @@ public class MainActivity extends Activity {
             });
             return;
         }
+        final int connectPort = localPortValue();
         start("Pareando na porta " + port + "...");
         background(() -> {
             try {
                 Adb.pair(this, Integer.parseInt(port), code);
-                finish(Status.SUCCESS, "Pareado com sucesso. Agora execute o comando.");
             } catch (Exception e) {
                 finish(Status.ERROR, "Falha no pareamento: " + Adb.describe(e));
+                return;
+            }
+            runOnUiThread(() -> append("Pareado. Conectando a este aparelho..."));
+            try {
+                int used = Adb.reconnectLocal(this, connectPort);
+                showConnectedPort(used);
+                finish(Status.SUCCESS, "Pareado e conectado" + portSuffix(used) + ". Agora execute o comando.");
+            } catch (Exception e) {
+                finish(Status.SUCCESS, "Pareado com sucesso, mas a conexão falhou (" + Adb.describe(e)
+                        + "). Informe a porta de conexão e toque em \"Conectar\".");
+            }
+        });
+    }
+
+    // ---------- Este aparelho: portas e conexão ----------
+
+    /** Porta de conexão digitada no modo "Este aparelho" (0 = procurar sozinho). */
+    private int localPortValue() {
+        try {
+            return Integer.parseInt(localPortField.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static String portSuffix(int port) {
+        return port > 0 ? " (porta " + port + ")" : "";
+    }
+
+    /** Põe no campo a porta em que a conexão local abriu (chamado de qualquer thread). */
+    private void showConnectedPort(final int port) {
+        if (port <= 0) return;
+        runOnUiThread(() -> {
+            localPortField.setText(String.valueOf(port));
+            localPorts.setText("Conectado na porta " + port + ".");
+        });
+    }
+
+    /** Procura na rede as portas de pareamento e de conexão deste aparelho e preenche os campos. */
+    private void detectLocalPorts() {
+        start("Procurando as portas da Depuração sem fio deste aparelho...");
+        background(() -> {
+            final int[] ports = Adb.findLocalPorts(this, 3000);
+            runOnUiThread(() -> {
+                String pairing = ports[0] > 0 ? String.valueOf(ports[0]) : "não anunciada";
+                String connect = ports[1] > 0 ? String.valueOf(ports[1]) : "não anunciada";
+                localPorts.setText("Pareamento: " + pairing + "   ·   Conexão: " + connect);
+                if (ports[0] > 0) portField.setText(String.valueOf(ports[0]));
+                if (ports[1] > 0) localPortField.setText(String.valueOf(ports[1]));
+            });
+            if (ports[0] <= 0 && ports[1] <= 0) {
+                finish(Status.ERROR, "Nenhuma porta encontrada. Ative a \"Depuração sem fio\" e confira o "
+                        + "Wi-Fi; a de pareamento só aparece com a tela \"Parear dispositivo com código de "
+                        + "pareamento\" aberta.");
+            } else {
+                finish(Status.SUCCESS, "Portas deste aparelho - pareamento: "
+                        + (ports[0] > 0 ? ports[0] : "-") + ", conexão: " + (ports[1] > 0 ? ports[1] : "-") + ".");
+            }
+        });
+    }
+
+    /** Conecta ao ADB deste aparelho na porta informada (ou procurando, se em branco). */
+    private void connectLocal() {
+        final int port = localPortValue();
+        start(port > 0 ? "Conectando a este aparelho na porta " + port + "..."
+                : "Procurando a porta de conexão deste aparelho...");
+        background(() -> {
+            try {
+                int used = Adb.reconnectLocal(this, port);
+                showConnectedPort(used);
+                String warning = Adb.grantSelfSecureSettings(this);
+                if (warning != null) runOnUiThread(() -> append(warning));
+                finish(Status.SUCCESS, "Conectado a este aparelho" + portSuffix(used) + ".");
+            } catch (AdbPairingRequiredException e) {
+                pairingRequired(null);
+            } catch (Exception e) {
+                finish(Status.ERROR, "Falha na conexão: " + Adb.describe(e));
             }
         });
     }
