@@ -172,6 +172,63 @@
                         android:text="Outro aparelho" />
                 </RadioGroup>
 
+                <!-- Este aparelho: portas da Depuração sem fio e conexão manual -->
+                <LinearLayout
+                    android:id="@+id/localBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:text="Portas deste aparelho" />
+
+                    <TextView
+                        android:id="@+id/localPorts"
+                        style="@style/Body"
+                        android:text="Toque em &quot;Detectar portas&quot; com a Depuração sem fio ativada." />
+
+                    <TextView
+                        style="@style/FieldLabel"
+                        android:layout_marginTop="10dp"
+                        android:text="Porta de conexão" />
+
+                    <EditText
+                        android:id="@+id/localConnectPort"
+                        style="@style/Field"
+                        android:hint="Automática"
+                        android:inputType="number" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/detectPorts"
+                            style="@style/ButtonOutline"
+                            android:layout_width="0dp"
+                            android:layout_marginEnd="10dp"
+                            android:layout_weight="1"
+                            android:text="Detectar portas" />
+
+                        <Button
+                            android:id="@+id/connectLocal"
+                            style="@style/ButtonOutline"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:text="Conectar" />
+                    </LinearLayout>
+
+                    <TextView
+                        style="@style/Body"
+                        android:layout_marginTop="10dp"
+                        android:text="A porta de conexão é o número depois dos dois-pontos em &quot;Depuração sem fio&quot; &gt; &quot;Endereço IP e porta&quot;. Ela muda quando a depuração reinicia; em branco, o app procura sozinho. A porta de pareamento fica na etapa 1." />
+                </LinearLayout>
+
                 <LinearLayout
                     android:id="@+id/remoteBox"
                     android:layout_width="match_parent"

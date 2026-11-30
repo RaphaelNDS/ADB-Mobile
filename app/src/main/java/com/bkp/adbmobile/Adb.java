@@ -133,12 +133,7 @@ public final class Adb {
     }
 
     private static boolean isLocal(NsdServiceInfo info) {
-        try {
-            InetAddress a = hostOf(info);
-            return a != null && NetworkInterface.getByInetAddress(a) != null;
-        } catch (Exception e) {
-            return false;
-        }
+        return isOwnAddress(hostOf(info));
     }
 
     /** Pareia com o código de 6 dígitos. Se port <= 0, usa a porta descoberta via mDNS. */
@@ -431,6 +426,40 @@ public final class Adb {
      * (Android 10 ou anterior não anuncia; "adb tcpip" também não).
      */
     public static List<Integer> discoverConnectPorts(Context context, final String host, long timeoutMs) {
+        return discoverPorts(context, CONNECT_SERVICE, timeoutMs, a -> host.equals(a.getHostAddress()));
+    }
+
+    /** Filtro de endereço para {@link #discoverPorts}. */
+    private interface HostMatch {
+        boolean matches(InetAddress address);
+    }
+
+    /** Endereço de uma interface deste aparelho (o anúncio é dele, não de outro da rede). */
+    private static boolean isOwnAddress(InetAddress a) {
+        try {
+            return a != null && NetworkInterface.getByInetAddress(a) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Portas da Depuração sem fio deste aparelho anunciadas na rede: {pareamento, conexão}
+     * (-1 = não anunciada). A de pareamento só aparece com a tela "Parear dispositivo com código
+     * de pareamento" aberta.
+     */
+    public static int[] findLocalPorts(Context context, long timeoutMs) {
+        List<Integer> pairing = discoverPorts(context, PAIRING_SERVICE, timeoutMs, Adb::isOwnAddress);
+        List<Integer> connect = discoverPorts(context, CONNECT_SERVICE, timeoutMs, Adb::isOwnAddress);
+        int p = pairing.isEmpty() ? -1 : pairing.get(pairing.size() - 1);
+        int c = connect.isEmpty() ? -1 : connect.get(connect.size() - 1);
+        if (p > 0) pairingPort = p;
+        return new int[]{p, c};
+    }
+
+    /** Procura o serviço {@code service} (mDNS) e devolve as portas dos anúncios aceitos por {@code match}. */
+    private static List<Integer> discoverPorts(Context context, String service, long timeoutMs,
+                                               final HostMatch match) {
         final List<Integer> ports = new ArrayList<>();
         final NsdManager nsd = (NsdManager) context.getApplicationContext().getSystemService(Context.NSD_SERVICE);
         if (nsd == null) return ports;
@@ -462,7 +491,7 @@ public final class Adb {
             }
         };
         try {
-            nsd.discoverServices(CONNECT_SERVICE, NsdManager.PROTOCOL_DNS_SD, listener);
+            nsd.discoverServices(service, NsdManager.PROTOCOL_DNS_SD, listener);
         } catch (Exception e) {
             return ports;
         }
@@ -489,7 +518,7 @@ public final class Adb {
                 });
                 resolved.await(3, TimeUnit.SECONDS);
                 NsdServiceInfo s = result[0];
-                if (s != null && hostOf(s) != null && host.equals(hostOf(s).getHostAddress())
+                if (s != null && hostOf(s) != null && s.getPort() > 0 && match.matches(hostOf(s))
                         && !ports.contains(s.getPort())) {
                     ports.add(s.getPort());
                 }
@@ -1063,14 +1092,93 @@ public final class Adb {
     /** Conexão ADB local (127.0.0.1), conectando se preciso. */
     private static AdbManager local(Context context) throws Exception {
         AdbManager manager = AdbManager.get(context);
-        if (!manager.isConnected()) {
-            ensureWirelessDebuggingOn(context);
-            if (!manager.autoConnect(context, 15000)) {
-                throw new IOException("Não foi possível conectar ao ADB. Verifique se a "
-                        + "\"Depuração sem fio\" está ativada e o Wi-Fi conectado.");
+        synchronized (LOCAL_LOCK) {
+            if (!manager.isConnected()) {
+                ensureWirelessDebuggingOn(context);
+                if (connectLocal(context, manager) == 0) {
+                    throw new IOException("Não foi possível conectar ao ADB. Verifique se a "
+                            + "\"Depuração sem fio\" está ativada e o Wi-Fi conectado, ou informe a "
+                            + "porta de conexão deste aparelho e toque em \"Conectar\".");
+                }
             }
         }
         return manager;
+    }
+
+    /** Uma conexão local por vez (comando, monitor e botão "Conectar" podem chegar juntos). */
+    private static final Object LOCAL_LOCK = new Object();
+    private static final String LOCAL_PORT_KEY = "localConnectPort";
+
+    /** Porta de conexão deste aparelho usada por último (ou digitada), -1 se nenhuma. */
+    public static int localConnectPort(Context context) {
+        return context.getSharedPreferences(LogMonitorService.PREFS, Context.MODE_PRIVATE)
+                .getInt(LOCAL_PORT_KEY, -1);
+    }
+
+    public static void setLocalConnectPort(Context context, int port) {
+        context.getSharedPreferences(LogMonitorService.PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(LOCAL_PORT_KEY, port).apply();
+    }
+
+    /** Uma tentativa em 127.0.0.1:port na conexão compartilhada. Pareamento pendente sobe como exceção. */
+    private static boolean tryLocalPort(AdbManager manager, int port) throws Exception {
+        try {
+            checkReachable("127.0.0.1", port);
+            if (manager.connect("127.0.0.1", port)) return true;
+        } catch (AdbPairingRequiredException e) {
+            throw e;
+        } catch (Exception ignored) {
+            // Porta antiga ou fechada.
+        }
+        try {
+            manager.disconnect();
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /**
+     * Conecta a conexão local: porta salva, depois a anunciada na rede, depois a busca da
+     * biblioteca. Devolve a porta usada, -1 se conectou sem saber a porta, 0 se não conectou.
+     */
+    private static int connectLocal(Context context, AdbManager manager) throws Exception {
+        int saved = localConnectPort(context);
+        if (saved > 0 && tryLocalPort(manager, saved)) return saved;
+        int found = findLocalPorts(context, 3000)[1];
+        if (found > 0 && found != saved && tryLocalPort(manager, found)) {
+            setLocalConnectPort(context, found);
+            return found;
+        }
+        return manager.autoConnect(context, 15000) ? -1 : 0;
+    }
+
+    /**
+     * Botão "Conectar" do modo "Este aparelho": refaz a conexão local na porta informada (ou, com
+     * {@code port} <= 0, procurando sozinho). Devolve a porta usada (-1 = desconhecida).
+     */
+    public static int reconnectLocal(Context context, int port) throws Exception {
+        AdbManager manager = AdbManager.get(context);
+        synchronized (LOCAL_LOCK) {
+            try {
+                manager.disconnect();
+            } catch (Exception ignored) {
+            }
+            ensureWirelessDebuggingOn(context);
+            if (port > 0) {
+                checkReachable("127.0.0.1", port);
+                if (!manager.connect("127.0.0.1", port)) {
+                    throw new IOException("Conexão recusada na porta " + port + ".");
+                }
+                setLocalConnectPort(context, port);
+                return port;
+            }
+            int used = connectLocal(context, manager);
+            if (used == 0) {
+                throw new IOException("Porta de conexão não encontrada. Ative a \"Depuração sem fio\" "
+                        + "e informe a porta mostrada em \"Endereço IP e porta\".");
+            }
+            return used;
+        }
     }
 
     /** Executa via root (su), para aparelhos que têm. Lança exceção se não houver su. */
