@@ -1120,19 +1120,47 @@ public final class Adb {
                 .putInt(LOCAL_PORT_KEY, port).apply();
     }
 
-    /** Uma tentativa em 127.0.0.1:port na conexão compartilhada. Pareamento pendente sobe como exceção. */
-    private static boolean tryLocalPort(AdbManager manager, int port) throws Exception {
-        try {
-            checkReachable("127.0.0.1", port);
-            if (manager.connect("127.0.0.1", port)) return true;
-        } catch (AdbPairingRequiredException e) {
-            throw e;
-        } catch (Exception ignored) {
-            // Porta antiga ou fechada.
-        }
+    /** Porta da conexão local aberta agora (-1 = desconhecida, aberta pela busca da biblioteca). */
+    private static volatile int connectedLocalPort = -1;
+
+    /**
+     * O adbd leva um instante para encerrar uma conexão que acabou de cair ou ser fechada; nesse
+     * meio-tempo recusa a nova conexão do mesmo cliente (visto no SM-T225, Android 14).
+     */
+    private static final long ADBD_SETTLE_MS = 1000;
+
+    private static void disconnectQuietly(AdbManager manager) {
         try {
             manager.disconnect();
         } catch (Exception ignored) {
+            // Já estava fechada.
+        }
+    }
+
+    /**
+     * Conecta a conexão compartilhada em 127.0.0.1:port. Se a porta responde mas a conexão não
+     * abre, tenta de novo uma vez depois de {@link #ADBD_SETTLE_MS}. Pareamento pendente sobe como
+     * exceção; porta fechada devolve false na hora.
+     */
+    private static boolean tryLocalPort(AdbManager manager, int port) throws Exception {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                checkReachable("127.0.0.1", port);
+            } catch (IOException closed) {
+                return false;
+            }
+            try {
+                if (manager.connect("127.0.0.1", port)) {
+                    connectedLocalPort = port;
+                    return true;
+                }
+            } catch (AdbPairingRequiredException e) {
+                throw e;
+            } catch (Exception ignored) {
+                // Tenta de novo abaixo.
+            }
+            disconnectQuietly(manager);
+            if (attempt == 0) Thread.sleep(ADBD_SETTLE_MS);
         }
         return false;
     }
@@ -1149,25 +1177,37 @@ public final class Adb {
             setLocalConnectPort(context, found);
             return found;
         }
+        connectedLocalPort = -1;
         return manager.autoConnect(context, 15000) ? -1 : 0;
     }
 
     /**
-     * Botão "Conectar" do modo "Este aparelho": refaz a conexão local na porta informada (ou, com
-     * {@code port} <= 0, procurando sozinho). Devolve a porta usada (-1 = desconhecida).
+     * Botão "Conectar" do modo "Este aparelho": conecta na porta informada (ou, com
+     * {@code port} <= 0, procurando sozinho). Já conectado nessa porta (ou sem porta pedida), só
+     * confirma. Devolve a porta usada (-1 = desconhecida).
      */
     public static int reconnectLocal(Context context, int port) throws Exception {
         AdbManager manager = AdbManager.get(context);
         synchronized (LOCAL_LOCK) {
-            try {
-                manager.disconnect();
-            } catch (Exception ignored) {
-            }
-            ensureWirelessDebuggingOn(context);
+            boolean connected = manager.isConnected();
+            if (connected && (port <= 0 || port == connectedLocalPort)) return connectedLocalPort;
+            if (!connected) ensureWirelessDebuggingOn(context);
             if (port > 0) {
-                checkReachable("127.0.0.1", port);
-                if (!manager.connect("127.0.0.1", port)) {
-                    throw new IOException("Conexão recusada na porta " + port + ".");
+                // Antes de desconectar: uma porta errada não derruba a conexão que funciona.
+                try {
+                    checkReachable("127.0.0.1", port);
+                } catch (IOException closed) {
+                    throw new IOException("Nada responde na porta " + port + " deste aparelho. Confira a porta "
+                            + "em \"Depuração sem fio\" > \"Endereço IP e porta\" ou deixe o campo em branco "
+                            + "para o app procurar.");
+                }
+            }
+            disconnectQuietly(manager);
+            if (connected) Thread.sleep(ADBD_SETTLE_MS);
+            if (port > 0) {
+                if (!tryLocalPort(manager, port)) {
+                    throw new IOException("A porta " + port + " respondeu, mas a conexão ADB não abriu. "
+                            + "Toque em \"Conectar\" de novo ou deixe o campo em branco.");
                 }
                 setLocalConnectPort(context, port);
                 return port;
